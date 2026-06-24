@@ -9,29 +9,54 @@ const PROJECT_ROOT = path.join(__dirname, '..', '..')   // devinci/electron/ →
 const WS_PORT = 7788
 let win, tray, python
 
-function isPortInUse(port) {
-  return new Promise(resolve => {
-    const tester = net.createConnection({ port, host: '127.0.0.1' })
+// Kill any stale process holding `port`, then wait (bounded) for it to release.
+// Returns true if the port is free afterwards. Checks both IPv4 (127.0.0.1) and
+// IPv6 (::1) because Python binds `localhost`, which may resolve to either.
+async function ensurePortFree(port) {
+  const { execSync } = require('child_process')
+
+  const probe = host => new Promise(resolve => {
+    const tester = net.createConnection({ port, host })
     tester.setTimeout(500)
     tester.once('connect', () => { tester.destroy(); resolve(true)  })
     tester.once('error',   () => { tester.destroy(); resolve(false) })
     tester.once('timeout', () => { tester.destroy(); resolve(false) })
   })
-}
+  const inUse = async () => (await Promise.all([probe('127.0.0.1'), probe('::1')])).some(Boolean)
 
-function killPortHolder(port) {
-  if (process.platform !== 'win32') return
-  const { execSync } = require('child_process')
-  try {
-    const out = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8' })
-    for (const line of out.split('\n').filter(l => l.includes('LISTENING'))) {
-      const pid = line.trim().split(/\s+/).pop()
-      if (pid && /^\d+$/.test(pid) && pid !== '0') {
-        execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' })
-        console.log(`[electron] killed stale process on :${port} (PID ${pid})`)
+  const kill = () => {
+    try {
+      if (process.platform === 'win32') {
+        const out = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8' })
+        for (const line of out.split('\n').filter(l => l.includes('LISTENING'))) {
+          const pid = line.trim().split(/\s+/).pop()
+          if (pid && /^\d+$/.test(pid) && pid !== '0') {
+            execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' })
+            console.log(`[electron] killed stale process on :${port} (PID ${pid})`)
+          }
+        }
+      } else {
+        // macOS / Linux — lsof lists every PID holding the port (any address family)
+        const out = execSync(`lsof -ti tcp:${port}`, { encoding: 'utf8' })
+        for (const pid of [...new Set(out.split('\n').map(s => s.trim()).filter(Boolean))]) {
+          if (/^\d+$/.test(pid) && Number(pid) !== process.pid) {
+            execSync(`kill -9 ${pid}`, { stdio: 'ignore' })
+            console.log(`[electron] killed stale process on :${port} (PID ${pid})`)
+          }
+        }
       }
+    } catch {
+      // lsof / netstat exit non-zero when nothing holds the port — that's fine
     }
-  } catch {}
+  }
+
+  if (!(await inUse())) return true
+  console.log('[electron] stale process on', port, '— killing it')
+  kill()
+  for (let i = 0; i < 10 && (await inUse()); i++) {
+    await new Promise(r => setTimeout(r, 200))
+  }
+  return !(await inUse())
 }
 
 // ── tray icon: programmatic blue dot ──────────────────────────────────────────
@@ -68,10 +93,9 @@ function makeTrayIcon() {
 // ── Python pipeline ───────────────────────────────────────────────────────────
 
 async function startPython() {
-  if (await isPortInUse(WS_PORT)) {
-    console.log('[electron] stale process on', WS_PORT, '— killing it')
-    killPortHolder(WS_PORT)
-    await new Promise(r => setTimeout(r, 700))
+  if (!(await ensurePortFree(WS_PORT))) {
+    console.error('[electron] port', WS_PORT, 'still in use after kill — aborting Python start')
+    return
   }
   console.log('[electron] starting Python pipeline...')
   python = spawn('uv', ['run', 'python', '-m', 'desktop.pipeline_server'], {
@@ -162,4 +186,14 @@ app.on('window-all-closed', e => e.preventDefault())   // keep alive even if win
 
 app.on('before-quit', () => {
   if (python) python.kill()
+  // `uv run` may leave an orphaned child holding the socket — free the port directly.
+  // Synchronous (quit hooks can't await), so we just fire the kill and move on.
+  try {
+    const { execSync } = require('child_process')
+    if (process.platform === 'win32') {
+      execSync(`for /f "tokens=5" %a in ('netstat -ano ^| findstr :${WS_PORT} ^| findstr LISTENING') do taskkill /F /PID %a`, { stdio: 'ignore', shell: 'cmd.exe' })
+    } else {
+      execSync(`lsof -ti tcp:${WS_PORT} | xargs kill -9`, { stdio: 'ignore' })
+    }
+  } catch {}
 })

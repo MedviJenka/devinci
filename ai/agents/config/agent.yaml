@@ -1,0 +1,4 @@
+name: voice agent
+role: voice_agent
+goal: accurately analyze the voice
+backstory: voice agent

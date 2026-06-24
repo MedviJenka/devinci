@@ -21,7 +21,8 @@ SAMPLE_RATE = 16_000
 CHUNK_SAMPLES = 1_024
 ENERGY_THRESHOLD = 0.008
 SILENCE_CHUNKS = 22
-WAKE_PHRASES = ("hey claude", "hey, claude", "ok claude", "okay claude")
+WAKE_PHRASES = ("hey claude", "hey, claude", "ok claude", "okay claude",
+                "hello claude", "hello, claude", "hi claude", "hi, claude")
 SESSION_WINDOW = 60.0
 
 _clients: set[ServerConnection] = set()
@@ -35,6 +36,19 @@ Decision rule — choose ONE path per command:
 • Complex (refactor, add feature, multi-file change, create module, write tests for a whole module):
   call delegate_to_crew with a full task description, then say exactly:
   "On it — I've handed that to the crew, I'll let you know when it's done." """
+
+# Fast conversational front-desk: greetings / small-talk get a quick spoken
+# reply without paying for the full coding agent. The model emits this exact
+# sentinel when the message is really a coding/project task to hand off instead.
+_CODE_SENTINEL = "__CODE__"
+_CHAT_SYSTEM = (
+    "You are a warm, friendly voice assistant. The user is talking to you out loud. "
+    "If their message is casual conversation — a greeting, thanks, how-are-you, or "
+    "general chit-chat — reply in ONE short, natural spoken sentence. No markdown. "
+    "If instead it is a coding or project task that needs reading files, editing code, "
+    f"running commands, or working in their repository, reply with exactly {_CODE_SENTINEL} "
+    f"and nothing else. When unsure, reply {_CODE_SENTINEL}."
+)
 
 _TOOLS = [
     {"name": "read_file",      "description": "Read a file.",               "input_schema": {"type": "object", "properties": {"path": {"type": "string"}},                                                    "required": ["path"]}},
@@ -152,7 +166,9 @@ class Pipeline:
             await asyncio.sleep(0.08)
 
             await _broadcast_state("processing")
-            response = await self._ask_claude(claude, command)
+            response = await self._small_talk(openai, command)
+            if response is None:                       # not chit-chat → coding agent
+                response = await self._ask_claude(claude, command)
             print(f"[pipeline] response: {response!r}")
 
             if response:
@@ -202,13 +218,39 @@ class Pipeline:
         buf.seek(0)
         buf.name = "audio.wav"
         try:
-            r = await client.audio.transcriptions.create(model="whisper-1", file=buf)
+            r = await client.audio.transcriptions.create(
+                model="whisper-1", file=buf, language="en",
+                prompt="The user is talking to a voice assistant named Claude.")
             return r.text.strip()
         except Exception as e:
             print(f"[pipeline] STT error: {e}")
             return ""
 
     # ── LLM ────────────────────────────────────────────────────────────────────
+
+    async def _small_talk(self, client: AsyncOpenAI, command: str) -> str | None:
+        """Fast conversational reply for greetings/small-talk.
+
+        Returns a short spoken reply, or None when the message is an actual
+        coding/project task that should be routed to the coding agent.
+        """
+        try:
+            resp = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                max_tokens=60,
+                temperature=0.6,
+                messages=[
+                    {"role": "system", "content": _CHAT_SYSTEM},
+                    {"role": "user", "content": command},
+                ],
+            )
+            reply = (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            print(f"[pipeline] small-talk error: {e}")
+            return None                                # on error, fall through to coding agent
+        if not reply or _CODE_SENTINEL in reply:
+            return None
+        return reply
 
     async def _ask_claude(self, client: AsyncAnthropic, command: str) -> str:
         messages: list = [{"role": "user", "content": command}]
@@ -310,7 +352,9 @@ class Pipeline:
     async def _speak_async(self, client: AsyncOpenAI, text: str) -> None:
         try:
             resp = await client.audio.speech.create(
-                model="tts-1", voice="shimmer", input=text, response_format="pcm")
+                model="gpt-4o-mini-tts", voice="shimmer", input=text,
+                instructions="Speak in a warm, friendly, natural conversational tone.",
+                response_format="pcm")
             pcm = np.frombuffer(resp.content, dtype=np.int16).astype(np.float32) / 32_768.0
             sd.play(pcm, samplerate=24_000)
             sd.wait()
