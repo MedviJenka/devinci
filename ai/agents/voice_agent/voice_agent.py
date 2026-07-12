@@ -11,8 +11,11 @@ from livekit.plugins import anthropic as lkanthropic
 from livekit.plugins import silero
 from settings import Config
 from pydantic import BaseModel, Field
-from ai.agents.hub import SingleAgent
+from pathlib import Path
 
+from ai.agents.config import SingleAgent
+
+_CONFIG_DIR = Path(__file__).parent / "config"
 
 type MoodType = Literal['PRODUCTIVE', 'NEUTRAL', 'FRUSTRATED', 'ANGRY', 'SATISFIED']
 
@@ -25,7 +28,9 @@ class VoiceSchema(BaseModel):
 
 
 def voice_agent(prompt: str) -> dict:
-    return SingleAgent(schema=VoiceSchema).run(prompt=prompt)
+    return SingleAgent(config_dir=_CONFIG_DIR, schema=VoiceSchema).run(
+        agent_name="agent", prompt=prompt
+    )
 
 
 WAKE_PHRASES = ("hey claude", "hey, claude", "okay claude", "ok claude")
