@@ -17,6 +17,7 @@ class Config(BaseSettings):
     LIVEKIT_API_SECRET:    str  = Field('')
     WORKING_DIR:           str  = Field('.')
     CLAUDE_API_KEY:        str  = Field('.')
+    CLAUDE_TOKEN:          str  = Field('.')
 
 Config = Config()
 

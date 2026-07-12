@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from dataclasses import dataclass, field
 from settings import Config
 
+
 T = TypeVar('T', bound=BaseModel)
 
 

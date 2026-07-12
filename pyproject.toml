@@ -13,4 +13,5 @@ dependencies = [
     "livekit-agents[anthropic,openai,silero]>=0.12.0",
     "pyqt6>=6.7.0",
     "websockets>=15.0.1",
+    "claude-agent-sdk>=0.2.116",
 ]
