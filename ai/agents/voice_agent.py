@@ -2,14 +2,34 @@ import time
 import subprocess
 import fnmatch
 from pathlib import Path
+from typing import Literal
+
 from livekit.agents import AgentSession, Agent, JobContext, WorkerOptions, cli
 from livekit.agents.llm import function_tool
 from livekit.plugins import openai as lkopenai
 from livekit.plugins import anthropic as lkanthropic
 from livekit.plugins import silero
 from settings import Config
+from pydantic import BaseModel, Field
+from ai.agents.hub import SingleAgent
+
+
+type MoodType = Literal['PRODUCTIVE', 'NEUTRAL', 'FRUSTRATED', 'ANGRY', 'SATISFIED']
+
+
+class VoiceSchema(BaseModel):
+    user_prompt: str      = Field(...,               description='user prompt')
+    users_mood:  MoodType = Field(default='NEUTRAL', description='Users mood.')
+    use_tools:   bool     = Field(default=False,     description='should the agent use tools')
+    actions:     str      = Field(..., description='what actions should i take based on the prompt')
+
+
+def voice_agent(prompt: str) -> dict:
+    return SingleAgent(schema=VoiceSchema).run(prompt=prompt)
+
 
 WAKE_PHRASES = ("hey claude", "hey, claude", "okay claude", "ok claude")
+
 SESSION_WINDOW = 60.0  # seconds before returning to standby after last activation
 
 INSTRUCTIONS = """You are a voice-activated coding assistant named Claude.

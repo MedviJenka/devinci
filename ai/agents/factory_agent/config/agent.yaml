@@ -1,0 +1,4 @@
+agent:
+  role: Factory Agent
+  goal: autonomously create agents
+  backstory: edit needed

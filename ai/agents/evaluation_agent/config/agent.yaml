@@ -1,0 +1,4 @@
+agent:
+  role: Evaluation
+  goal: evaluate if this output can proceed to the next step
+  backstory: edit needed
