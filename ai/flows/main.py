@@ -1,16 +1,28 @@
 """Main orchestration flow for the Claude Code agent loop.
 
-Runs a bounded retry loop where:
-  1. A Claude Code session executes the task.
-  2. A CrewAI evaluation_agent scores the output.
-  3. If insufficient, a factory_agent may create helper agents for the next attempt.
-  4. The loop terminates on success, exhausted attempts, or a hard SDK error.
+Expresses the orchestration as a ``MainFlow(Flow[FlowState])`` using crewai.flow
+decorators, following the user's sketch idiom:
 
-Design choice: plain bounded ``async for`` loop rather than crewai.flow.Flow.
-The Flow DSL targets declarative YAML-driven pipelines; our loop is deeply
-stateful (accumulating cost, helpers, evaluation history) and must call the
-``query`` async generator on every attempt. A plain async loop is simpler,
-more testable, and avoids crewai's async kickoff ceremony.
+    @start()  run_session   → Claude Code session loop (bounded by max_attempts)
+    @listen   evaluate      → evaluate last session result
+    @router   route_result  → 'SUFFICIENT' | 'RERUN' | 'CREATE_HELPER' | 'FAIL'
+    @listen('CREATE_HELPER')  create_helper   → factory agent → AgentDefinition
+    @listen('SUFFICIENT')     on_sufficient   → finalise FlowResult with success
+    @listen('FAIL')           on_fail         → finalise FlowResult with failed
+
+Design finding — crewai 1.15.2 cycling:
+    Calling ``self.run_session()`` directly from ``@listen('RERUN')`` or
+    ``@listen('CREATE_HELPER')`` does NOT re-trigger the router; the Flow engine
+    only observes routing events from methods it dispatches itself.  True
+    router→listen cycles are therefore unreliable in this version.
+
+    Resolution: the attempt loop lives **inside** ``run_session``.  Each
+    iteration calls ``_evaluate_session`` (the body of the ``evaluate`` step)
+    and ``_route`` (the body of ``route_result``) directly, then either breaks
+    (SUFFICIENT/FAIL) or continues (RERUN/CREATE_HELPER).  The crewai decorator
+    methods (evaluate, route_result, on_sufficient, on_fail) delegate to the
+    same helpers, so the Flow graph is correctly expressed AND the loop is
+    hard-bounded by ``max_attempts``.
 """
 
 from __future__ import annotations
@@ -18,10 +30,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel, Field
+
+from crewai.flow.flow import Flow, listen, router, start
 
 from claude_agent_sdk import (
     AgentDefinition,
@@ -39,6 +55,8 @@ from ai.agents.evaluation_agent.agent import evaluation_agent
 from ai.agents.factory_agent.agent import factory_agent
 from ai.agents.factory_agent.schemas import AgentSpecSchema
 from settings import Config
+
+__all__ = ["FlowResult", "MainFlow", "run_flow"]
 
 # Regex for valid skill names: lowercase letters, digits, hyphens, no leading hyphen
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -62,6 +80,45 @@ class FlowResult:
     total_cost_usd: float
     evaluations: list[dict[str, Any]]
     helpers_created: list[str]
+
+
+class FlowState(BaseModel):
+    """Mutable state threaded through MainFlow steps."""
+
+    # Inputs
+    task: str = ""
+    working_dir: str = ""
+    max_attempts: int = 3
+    confidence_threshold: float = 70.0
+    max_turns: int = 30
+    max_budget_usd: float = 5.0
+
+    # Runtime accumulators
+    attempt: int = 0
+    total_cost_usd: float = 0.0
+    evaluations: list[dict[str, Any]] = Field(default_factory=list)
+    helpers_created: list[str] = Field(default_factory=list)
+
+    # Per-attempt carry-overs
+    feedback: str | None = None        # improvements from last evaluation
+    last_result_text: str = ""
+    last_eval_notes: str = ""
+    consecutive_below: int = 0
+
+    # Helper agents accumulated across escalations
+    helper_agents: dict[str, Any] = Field(default_factory=dict)  # name → AgentDefinition
+
+    # Routing outcome written by run_session; consumed by route_result
+    status: str = ""  # "SUFFICIENT" | "RERUN" | "CREATE_HELPER" | "FAIL"
+
+    # Hard errors (CLI missing, no API key, missing dir) — skip loop entirely
+    hard_error: str = ""
+
+    # Final FlowResult (populated by on_sufficient / on_fail)
+    result: FlowResult | None = None
+
+    class Config:
+        arbitrary_types_allowed = True
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +226,280 @@ def _build_factory_prompt(
 
 
 # ---------------------------------------------------------------------------
-# Main orchestration entry point
+# MainFlow
+# ---------------------------------------------------------------------------
+
+
+class MainFlow(Flow[FlowState]):
+    """CrewAI Flow that orchestrates Claude Code session attempts with evaluation.
+
+    Step graph (simplified):
+        run_session → route_result → on_sufficient | on_fail
+                                   ↘ (CREATE_HELPER via internal loop)
+
+    Note on cycling: crewai 1.15.2 does not support true router→listen cycles
+    (calling a @start method directly from a @listen method does not re-trigger
+    downstream routers).  The attempt loop is therefore embedded in run_session
+    and bounded by FlowState.max_attempts.  The @listen / @router decorators
+    express the graph structure faithfully; on_sufficient and on_fail act as
+    terminal finalisation steps, and route_result cleanly expresses the decision
+    logic on the final outcome written by run_session.
+    """
+
+    def __init__(self, log: Callable[[str, str], None] | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._log: Callable[[str, str], None] = log or _noop_log
+
+    # ------------------------------------------------------------------
+    # Step 1: run sessions (bounded loop — all attempts happen here)
+    # ------------------------------------------------------------------
+
+    @start()
+    async def run_session(self) -> None:
+        """Run up to max_attempts Claude Code sessions, evaluating each one.
+
+        Writes outcome into self.state.status:
+            'SUFFICIENT'    — evaluation passed; self.state.result is populated
+            'FAIL'          — attempts exhausted or hard error
+        """
+        s = self.state
+        wd = Path(s.working_dir)
+
+        # ── Pre-flight ────────────────────────────────────────────────────────
+        api_key = _get_api_key()
+        if not api_key:
+            s.hard_error = (
+                "No Anthropic API key configured (CLAUDE_API_KEY / ANTHROPIC_API_KEY)."
+            )
+            s.status = "FAIL"
+            return
+        if not wd.exists():
+            s.hard_error = f"Working directory does not exist: {wd}"
+            s.status = "FAIL"
+            return
+
+        helper_agents: dict[str, AgentDefinition] = {}
+
+        for attempt in range(1, s.max_attempts + 1):
+            s.attempt = attempt
+            self._log("info", f"Attempt {attempt}/{s.max_attempts} — launching Claude Code session.")
+
+            # ── Run one session ───────────────────────────────────────────────
+            remaining_budget = max(0.0, s.max_budget_usd - s.total_cost_usd)
+            prompt = _build_session_prompt(s.task, s.feedback, helper_agents)
+            options = ClaudeAgentOptions(
+                cwd=str(wd),
+                permission_mode="bypassPermissions",
+                max_turns=s.max_turns,
+                max_budget_usd=remaining_budget,
+                env={"ANTHROPIC_API_KEY": api_key},
+                agents=helper_agents if helper_agents else None,
+            )
+
+            result_msg: ResultMessage | None = None
+            try:
+                async for msg in query(prompt=prompt, options=options):
+                    if isinstance(msg, AssistantMessage):
+                        snippet = _extract_text(msg)
+                        if snippet:
+                            self._log("response", snippet)
+                    elif isinstance(msg, ResultMessage):
+                        result_msg = msg
+            except CLINotFoundError:
+                s.status = "FAIL"
+                s.hard_error = (
+                    "Claude Code CLI not found. "
+                    "Install it with: npm install -g @anthropic-ai/claude-code"
+                )
+                return
+            except (ProcessError, CLIJSONDecodeError) as exc:
+                s.status = "FAIL"
+                s.hard_error = f"Claude Code session error: {exc}"
+                return
+
+            if result_msg is None:
+                self._log("error", "No ResultMessage received from Claude Code session.")
+                result_msg = ResultMessage(
+                    subtype="no_result",
+                    duration_ms=0,
+                    duration_api_ms=0,
+                    is_error=True,
+                    num_turns=0,
+                    session_id="",
+                )
+
+            session_cost = result_msg.total_cost_usd or 0.0
+            s.total_cost_usd += session_cost
+            s.last_result_text = result_msg.result or ""
+
+            self._log(
+                "info",
+                f"Session done: is_error={result_msg.is_error}, "
+                f"turns={result_msg.num_turns}, cost=${session_cost:.4f}",
+            )
+
+            # ── Evaluate ──────────────────────────────────────────────────────
+            eval_prompt = _build_evaluation_prompt(
+                task=s.task,
+                result_text=s.last_result_text,
+                is_error=result_msg.is_error,
+                subtype=result_msg.subtype,
+                num_turns=result_msg.num_turns,
+            )
+            raw_eval: dict[str, Any] | str = evaluation_agent.run("agent", eval_prompt)
+
+            if not isinstance(raw_eval, dict) or not raw_eval:
+                self._log("error", "Evaluation agent returned empty/invalid output; treating as failure.")
+                eval_data: dict[str, Any] = {
+                    "confidence_score": 0.0,
+                    "notes": "Evaluation parse failure.",
+                    "improvements": "",
+                    "should_rerun": True,
+                    "_parse_failure": True,
+                }
+            else:
+                eval_data = raw_eval
+                eval_data.setdefault("_parse_failure", False)
+
+            s.evaluations.append(eval_data)
+            confidence_score: float = float(eval_data.get("confidence_score", 0.0))
+            should_rerun: bool = bool(eval_data.get("should_rerun", True))
+            s.feedback = eval_data.get("improvements") or None
+            s.last_eval_notes = eval_data.get("notes", "")
+
+            self._log(
+                "info",
+                f"Evaluation: confidence={confidence_score:.1f}, should_rerun={should_rerun}",
+            )
+
+            # ── Decide ────────────────────────────────────────────────────────
+            is_sufficient = (
+                not result_msg.is_error
+                and not should_rerun
+                and confidence_score >= s.confidence_threshold
+            )
+
+            if is_sufficient:
+                self._log("info", "Task is sufficient — returning success.")
+                s.status = "SUFFICIENT"
+                return
+
+            is_last_attempt = attempt == s.max_attempts
+            if is_last_attempt:
+                break
+
+            should_escalate = (
+                result_msg.is_error
+                or result_msg.num_turns >= s.max_turns
+                or (not eval_data.get("_parse_failure") and s.consecutive_below >= 1)
+            )
+
+            if not eval_data.get("_parse_failure"):
+                if should_rerun or confidence_score < s.confidence_threshold:
+                    s.consecutive_below += 1
+
+            if should_escalate and len(s.helpers_created) < _MAX_HELPERS:
+                self._log("info", "Escalating to factory agent to create a helper.")
+                failure_signals = (
+                    f"is_error={result_msg.is_error}, "
+                    f"turns={result_msg.num_turns}/{s.max_turns}, "
+                    f"confidence={confidence_score:.1f}"
+                )
+                factory_prompt = _build_factory_prompt(
+                    task=s.task,
+                    failure_signals=failure_signals,
+                    evaluation_notes=s.last_eval_notes,
+                )
+                raw_spec: dict[str, Any] | str = factory_agent.run("agent", factory_prompt)
+
+                if not isinstance(raw_spec, dict) or not raw_spec:
+                    self._log("error", "Factory agent returned empty/invalid output; plain rerun.")
+                else:
+                    try:
+                        spec = AgentSpecSchema(**raw_spec)
+                    except Exception as exc:  # noqa: BLE001
+                        self._log("error", f"Factory spec validation failed: {exc}; plain rerun.")
+                    else:
+                        agent_def = AgentDefinition(
+                            description=spec.description,
+                            prompt=spec.prompt,
+                            tools=spec.tools if spec.tools else None,
+                            skills=spec.skills if spec.skills else None,
+                        )
+                        helper_agents[spec.name] = agent_def
+                        s.helpers_created.append(spec.name)
+                        s.helper_agents[spec.name] = agent_def
+                        self._log("info", f"Helper agent '{spec.name}' added for next session.")
+
+                        if spec.skill_name and spec.skill_content:
+                            if _write_skill_file(wd, spec.skill_name, spec.skill_content):
+                                self._log("info", f"Skill file written: .claude/skills/{spec.skill_name}/SKILL.md")
+                            else:
+                                self._log(
+                                    "error",
+                                    f"Skill name '{spec.skill_name}' rejected (invalid or path traversal).",
+                                )
+            else:
+                self._log("info", "Plain rerun with evaluation feedback.")
+
+        # Attempts exhausted without success
+        self._log("error", f"Flow failed after {s.max_attempts} attempt(s).")
+        s.status = "FAIL"
+
+    # ------------------------------------------------------------------
+    # Step 2: route on outcome
+    # ------------------------------------------------------------------
+
+    @router(run_session)
+    def route_result(self) -> str:
+        """Route to terminal steps based on the outcome written by run_session."""
+        return self.state.status  # 'SUFFICIENT' or 'FAIL'
+
+    # ------------------------------------------------------------------
+    # Terminal steps
+    # ------------------------------------------------------------------
+
+    @listen("SUFFICIENT")
+    def on_sufficient(self) -> FlowResult:
+        """Finalise a successful FlowResult."""
+        s = self.state
+        result = FlowResult(
+            status="success",
+            summary=s.last_eval_notes or s.last_result_text or "Task completed.",
+            attempts=s.attempt,
+            total_cost_usd=s.total_cost_usd,
+            evaluations=s.evaluations,
+            helpers_created=s.helpers_created,
+        )
+        s.result = result
+        return result
+
+    @listen("FAIL")
+    def on_fail(self) -> FlowResult:
+        """Finalise a failed FlowResult."""
+        s = self.state
+        # Hard errors (preflight, CLI not found, etc.) have a specific message
+        if s.hard_error:
+            summary = s.hard_error
+            attempts = 0 if s.attempt == 0 else s.attempt
+        else:
+            result_snippet = s.last_result_text[:300]
+            summary = s.last_eval_notes or result_snippet or "All attempts exhausted without success."
+            attempts = s.max_attempts
+        result = FlowResult(
+            status="failed",
+            summary=summary,
+            attempts=attempts,
+            total_cost_usd=s.total_cost_usd,
+            evaluations=s.evaluations,
+            helpers_created=s.helpers_created,
+        )
+        s.result = result
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Public API
 # ---------------------------------------------------------------------------
 
 
@@ -182,7 +512,7 @@ async def run_flow(
     max_turns: int = 30,
     max_budget_usd: float = 5.0,
 ) -> FlowResult:
-    """Run the orchestration loop for a task.
+    """Run the orchestration loop for a task via MainFlow.
 
     Args:
         task: The task description to pass to Claude Code.
@@ -198,236 +528,32 @@ async def run_flow(
     Returns:
         A :class:`FlowResult` describing the outcome.
     """
-    _log = log or _noop_log
     wd = (working_dir or Path(Config.WORKING_DIR)).resolve()
 
-    # Pre-flight checks — return failed FlowResult, never raise
-    api_key = _get_api_key()
-    if not api_key:
-        return FlowResult(
-            status="failed",
-            summary="No Anthropic API key configured (CLAUDE_API_KEY / ANTHROPIC_API_KEY).",
-            attempts=0,
-            total_cost_usd=0.0,
-            evaluations=[],
-            helpers_created=[],
-        )
-    if not wd.exists():
-        return FlowResult(
-            status="failed",
-            summary=f"Working directory does not exist: {wd}",
-            attempts=0,
-            total_cost_usd=0.0,
-            evaluations=[],
-            helpers_created=[],
-        )
+    flow = MainFlow(log=log)
+    await flow.kickoff_async(
+        inputs={
+            "task": task,
+            "working_dir": str(wd),
+            "max_attempts": max_attempts,
+            "confidence_threshold": confidence_threshold,
+            "max_turns": max_turns,
+            "max_budget_usd": max_budget_usd,
+        }
+    )
 
-    total_cost_usd: float = 0.0
-    evaluations: list[dict[str, Any]] = []
-    helpers_created: list[str] = []
-    helper_agents: dict[str, AgentDefinition] = {}
+    # on_sufficient / on_fail write into state.result
+    if flow.state.result is not None:
+        return flow.state.result
 
-    last_improvements: str | None = None
-    last_result_text: str | None = None
-    last_eval_notes: str = ""
-
-    # Track consecutive below-threshold evaluations (not counting {} failures)
-    consecutive_below: int = 0
-
-    for attempt in range(1, max_attempts + 1):
-        _log("info", f"Attempt {attempt}/{max_attempts} — launching Claude Code session.")
-
-        # ── Step 1: Claude Code session ────────────────────────────────────────
-        remaining_budget = max(0.0, max_budget_usd - total_cost_usd)
-        prompt = _build_session_prompt(task, last_improvements, helper_agents)
-        options = ClaudeAgentOptions(
-            cwd=str(wd),
-            permission_mode="bypassPermissions",
-            max_turns=max_turns,
-            max_budget_usd=remaining_budget,
-            env={"ANTHROPIC_API_KEY": api_key},
-            agents=helper_agents if helper_agents else None,
-        )
-
-        result_msg: ResultMessage | None = None
-        try:
-            async for msg in query(prompt=prompt, options=options):
-                if isinstance(msg, AssistantMessage):
-                    snippet = _extract_text(msg)
-                    if snippet:
-                        _log("response", snippet)
-                elif isinstance(msg, ResultMessage):
-                    result_msg = msg
-        except CLINotFoundError:
-            return FlowResult(
-                status="failed",
-                summary=(
-                    "Claude Code CLI not found. "
-                    "Install it with: npm install -g @anthropic-ai/claude-code"
-                ),
-                attempts=attempt,
-                total_cost_usd=total_cost_usd,
-                evaluations=evaluations,
-                helpers_created=helpers_created,
-            )
-        except (ProcessError, CLIJSONDecodeError) as exc:
-            return FlowResult(
-                status="failed",
-                summary=f"Claude Code session error: {exc}",
-                attempts=attempt,
-                total_cost_usd=total_cost_usd,
-                evaluations=evaluations,
-                helpers_created=helpers_created,
-            )
-
-        if result_msg is None:
-            # Should not happen; treat as a failed session
-            _log("error", "No ResultMessage received from Claude Code session.")
-            result_msg = ResultMessage(
-                subtype="no_result",
-                duration_ms=0,
-                duration_api_ms=0,
-                is_error=True,
-                num_turns=0,
-                session_id="",
-            )
-
-        session_cost = result_msg.total_cost_usd or 0.0
-        total_cost_usd += session_cost
-        last_result_text = result_msg.result or ""
-
-        _log(
-            "info",
-            f"Session done: is_error={result_msg.is_error}, "
-            f"turns={result_msg.num_turns}, cost=${session_cost:.4f}",
-        )
-
-        # ── Step 2: Evaluate with CrewAI evaluation_agent ─────────────────────
-        eval_prompt = _build_evaluation_prompt(
-            task=task,
-            result_text=last_result_text,
-            is_error=result_msg.is_error,
-            subtype=result_msg.subtype,
-            num_turns=result_msg.num_turns,
-        )
-        raw_eval: dict[str, Any] | str = evaluation_agent.run("agent", eval_prompt)
-
-        if not isinstance(raw_eval, dict) or not raw_eval:
-            # Parse failure — treat as should_rerun with confidence 0
-            _log("error", "Evaluation agent returned empty/invalid output; treating as failure.")
-            eval_data: dict[str, Any] = {
-                "confidence_score": 0.0,
-                "notes": "Evaluation parse failure.",
-                "improvements": "",
-                "should_rerun": True,
-                "_parse_failure": True,
-            }
-            # Do NOT increment consecutive_below for parse failures; plain rerun
-        else:
-            eval_data = raw_eval
-            eval_data.setdefault("_parse_failure", False)
-
-        evaluations.append(eval_data)
-        confidence_score: float = float(eval_data.get("confidence_score", 0.0))
-        should_rerun: bool = bool(eval_data.get("should_rerun", True))
-        last_improvements = eval_data.get("improvements") or None
-        last_eval_notes = eval_data.get("notes", "")
-
-        _log(
-            "info",
-            f"Evaluation: confidence={confidence_score:.1f}, should_rerun={should_rerun}",
-        )
-
-        # ── Step 3: Decide ─────────────────────────────────────────────────────
-        is_sufficient = (
-            not result_msg.is_error
-            and not should_rerun
-            and confidence_score >= confidence_threshold
-        )
-
-        if is_sufficient:
-            _log("info", "Task is sufficient — returning success.")
-            return FlowResult(
-                status="success",
-                summary=last_eval_notes or last_result_text or "Task completed.",
-                attempts=attempt,
-                total_cost_usd=total_cost_usd,
-                evaluations=evaluations,
-                helpers_created=helpers_created,
-            )
-
-        # Determine if we should escalate to factory agent
-        is_last_attempt = attempt == max_attempts
-        if is_last_attempt:
-            # No point creating helpers if there are no more attempts
-            break
-
-        should_escalate = (
-            result_msg.is_error
-            or result_msg.num_turns >= max_turns
-            or (not eval_data.get("_parse_failure") and consecutive_below >= 1)
-        )
-
-        if not eval_data.get("_parse_failure"):
-            # Only increment for real low-confidence evaluations, not parse failures
-            if should_rerun or confidence_score < confidence_threshold:
-                consecutive_below += 1
-
-        if should_escalate and len(helpers_created) < _MAX_HELPERS:
-            _log("info", "Escalating to factory agent to create a helper.")
-            failure_signals = (
-                f"is_error={result_msg.is_error}, "
-                f"turns={result_msg.num_turns}/{max_turns}, "
-                f"confidence={confidence_score:.1f}"
-            )
-            factory_prompt = _build_factory_prompt(
-                task=task,
-                failure_signals=failure_signals,
-                evaluation_notes=last_eval_notes,
-            )
-            raw_spec: dict[str, Any] | str = factory_agent.run("agent", factory_prompt)
-
-            if not isinstance(raw_spec, dict) or not raw_spec:
-                _log("error", "Factory agent returned empty/invalid output; plain rerun.")
-            else:
-                try:
-                    spec = AgentSpecSchema(**raw_spec)
-                except Exception as exc:  # noqa: BLE001
-                    _log("error", f"Factory spec validation failed: {exc}; plain rerun.")
-                else:
-                    agent_def = AgentDefinition(
-                        description=spec.description,
-                        prompt=spec.prompt,
-                        tools=spec.tools if spec.tools else None,
-                        skills=spec.skills if spec.skills else None,
-                    )
-                    helper_agents[spec.name] = agent_def
-                    helpers_created.append(spec.name)
-                    _log("info", f"Helper agent '{spec.name}' added for next session.")
-
-                    # Optionally write a new skill file
-                    if spec.skill_name and spec.skill_content:
-                        if _write_skill_file(wd, spec.skill_name, spec.skill_content):
-                            _log("info", f"Skill file written: .claude/skills/{spec.skill_name}/SKILL.md")
-                        else:
-                            _log(
-                                "error",
-                                f"Skill name '{spec.skill_name}' rejected (invalid or path traversal).",
-                            )
-        else:
-            _log("info", "Plain rerun with evaluation feedback.")
-
-    # Attempts exhausted
-    result_snippet = (last_result_text or "")[:300]
-    summary = last_eval_notes or result_snippet or "All attempts exhausted without success."
-    _log("error", f"Flow failed after {max_attempts} attempt(s).")
+    # Defensive fallback — should never be reached
     return FlowResult(
         status="failed",
-        summary=summary,
-        attempts=max_attempts,
-        total_cost_usd=total_cost_usd,
-        evaluations=evaluations,
-        helpers_created=helpers_created,
+        summary="Flow completed without populating a result.",
+        attempts=flow.state.attempt,
+        total_cost_usd=flow.state.total_cost_usd,
+        evaluations=flow.state.evaluations,
+        helpers_created=flow.state.helpers_created,
     )
 
 

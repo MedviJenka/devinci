@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
-from ai.flows.main import FlowResult, _SKILL_NAME_RE, _write_skill_file, run_flow
+from ai.flows.main import FlowResult, MainFlow, _SKILL_NAME_RE, _write_skill_file, run_flow
 
 
 # ---------------------------------------------------------------------------
@@ -475,3 +475,47 @@ class TestHelperCap:
 
         assert result.status == "failed"
         assert len(result.helpers_created) <= 2
+
+
+# ---------------------------------------------------------------------------
+# Test: MainFlow class routes 'SUFFICIENT' on a high-confidence first attempt
+# ---------------------------------------------------------------------------
+
+
+class TestMainFlowSufficientRoute:
+    def test_routes_sufficient_on_high_confidence_first_attempt(self, tmp_wd: Path) -> None:
+        """Flow-level smoke: MainFlow.kickoff_async resolves to 'SUFFICIENT' when
+        the first session produces a high-confidence evaluation."""
+        result_msg = _make_result_message()
+        fake_query = _async_gen_factory(
+            _make_assistant_message("Done!"),
+            result_msg,
+        )
+
+        with (
+            patch("ai.flows.main.query", fake_query),
+            patch("ai.flows.main.evaluation_agent") as mock_eval_agent,
+            patch("ai.flows.main.factory_agent"),
+            patch("ai.flows.main._get_api_key", return_value="test-key"),
+        ):
+            mock_eval_agent.run.return_value = _good_eval()
+
+            flow = MainFlow()
+            asyncio.run(
+                flow.kickoff_async(
+                    inputs={
+                        "task": "Do something",
+                        "working_dir": str(tmp_wd),
+                        "max_attempts": 3,
+                        "confidence_threshold": 70.0,
+                        "max_turns": 30,
+                        "max_budget_usd": 5.0,
+                    }
+                )
+            )
+
+        assert flow.state.status == "SUFFICIENT"
+        assert flow.state.result is not None
+        assert flow.state.result.status == "success"
+        assert flow.state.result.attempts == 1
+        assert flow.state.result.evaluations[0]["confidence_score"] == 85.0
