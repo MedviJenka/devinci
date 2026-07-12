@@ -238,10 +238,8 @@ class TestVoiceAgentWiring:
 
     def test_voice_agent_imports_from_config_not_hub(self) -> None:
         """Ensure voice_agent no longer imports SingleAgent from the empty hub module."""
-        import importlib, ast, textwrap
-
-        src = Path(
-            "/Users/medvijenia/dev/devinci/ai/agents/voice_agent/voice_agent.py"
+        src = (
+            Path(__file__).parent.parent / "ai/agents/voice_agent/voice_agent.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(src)
         imports = [
@@ -258,8 +256,8 @@ class TestVoiceAgentWiring:
         )
 
     def test_voice_agent_imports_single_agent_from_config(self) -> None:
-        src = Path(
-            "/Users/medvijenia/dev/devinci/ai/agents/voice_agent/voice_agent.py"
+        src = (
+            Path(__file__).parent.parent / "ai/agents/voice_agent/voice_agent.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(src)
         for node in ast.walk(tree):

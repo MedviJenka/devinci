@@ -9,9 +9,8 @@ from livekit.agents.llm import function_tool
 from livekit.plugins import openai as lkopenai
 from livekit.plugins import anthropic as lkanthropic
 from livekit.plugins import silero
-from settings import Config
 from pydantic import BaseModel, Field
-from pathlib import Path
+from settings import Config
 
 from ai.agents.config import SingleAgent
 

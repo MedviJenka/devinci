@@ -5,9 +5,10 @@ All agent packages (evaluation_agent, factory_agent, etc.) import from here.
 
 from __future__ import annotations
 
-import yaml
 from pathlib import Path
 from typing import Any, Generic, Optional, Type, TypeVar
+
+import yaml
 
 from crewai import Agent, LLM
 from crewai.lite_agent_output import LiteAgentOutput
@@ -72,7 +73,7 @@ class SingleAgent(Generic[T], LLMConfig):
     def _agent(self, name: str) -> Agent:
         return Agent(config=self._config[name], llm=self.llm, verbose=True)
 
-    def run(self, agent_name: str, prompt: str) -> Any:
+    def run(self, agent_name: str, prompt: str) -> dict[str, Any] | str:
         """Run the named agent with *prompt*.
 
         Args:
