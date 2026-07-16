@@ -25,20 +25,15 @@ Design finding — crewai 1.15.2 cycling:
     hard-bounded by ``max_attempts``.
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import re
-from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
 from pydantic import BaseModel, Field
-
 from crewai.flow.flow import Flow, listen, router, start
-
 from claude_agent_sdk import (
     AgentDefinition,
     AssistantMessage,
@@ -50,11 +45,11 @@ from claude_agent_sdk import (
     TextBlock,
     query,
 )
-
 from ai.agents.evaluation_agent.agent import evaluation_agent
 from ai.agents.factory_agent.agent import factory_agent
 from ai.agents.factory_agent.schemas import AgentSpecSchema
 from settings import Config
+
 
 __all__ = ["FlowResult", "MainFlow", "run_flow"]
 
