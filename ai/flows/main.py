@@ -29,9 +29,8 @@ import argparse
 import asyncio
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 from crewai.flow.flow import Flow, listen, router, start
 from claude_agent_sdk import (
@@ -65,15 +64,14 @@ _MAX_HELPERS = 2
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class FlowResult:
+class FlowResult(BaseModel):
     """Result of a completed orchestration flow run."""
 
-    status: str  # "success" | "failed"
-    summary: str
-    attempts: int
-    total_cost_usd: float
-    evaluations: list[dict[str, Any]]
+    status:          Literal["success", "failed"]
+    summary:         str
+    attempts:        int
+    total_cost_usd:  float
+    evaluations:     list[dict[str, Any]]
     helpers_created: list[str]
 
 
@@ -81,12 +79,12 @@ class FlowState(BaseModel):
     """Mutable state threaded through MainFlow steps."""
 
     # Inputs
-    task: str = ""
-    working_dir: str = ""
-    max_attempts: int = 3
+    task:                 str = ""
+    working_dir:          str = ""
+    max_attempts:         int = 3
     confidence_threshold: float = 70.0
-    max_turns: int = 30
-    max_budget_usd: float = 5.0
+    max_turns:            int = 30
+    max_budget_usd:       float = 5.0
 
     # Runtime accumulators
     attempt: int = 0
@@ -162,11 +160,7 @@ def _write_skill_file(working_dir: Path, skill_name: str, content: str) -> bool:
     return True
 
 
-def _build_session_prompt(
-    task: str,
-    improvements: str | None,
-    helper_agents: dict[str, AgentDefinition],
-) -> str:
+def _build_session_prompt(task: str, improvements: str | None, helper_agents: dict[str, AgentDefinition]) -> str:
     """Build the prompt for a Claude Code session."""
     parts: list[str] = [task]
     if improvements:
@@ -205,11 +199,7 @@ def _build_evaluation_prompt(
     )
 
 
-def _build_factory_prompt(
-    task: str,
-    failure_signals: str,
-    evaluation_notes: str,
-) -> str:
+def _build_factory_prompt(task: str, failure_signals: str, evaluation_notes: str) -> str:
     """Build the prompt for the factory agent."""
     return (
         f"Task that the current agent lineup failed to complete:\n{task}\n\n"
@@ -456,7 +446,7 @@ class MainFlow(Flow[FlowState]):
 
     @listen("SUFFICIENT")
     def on_sufficient(self) -> FlowResult:
-        """Finalise a successful FlowResult."""
+        """Finalize a successful FlowResult."""
         s = self.state
         result = FlowResult(
             status="success",
